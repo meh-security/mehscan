@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -23,6 +24,7 @@ use crate::code::native_drogon::DrogonProjectContext;
 use crate::code::native_invalidation::NativeInvalidationProjectContext;
 use crate::code::node_context::NodeProjectContext;
 use crate::code::node_modules::NodeModuleIndex;
+use crate::code::node_parse_cache::{NodeParseCache, ParseTiming};
 use crate::code::object_input::ObjectInputProjectContext;
 use crate::code::python_context::PythonProjectContext;
 use crate::code::rust_project::RustProjectContext;
@@ -72,7 +74,13 @@ pub struct ScanProfile {
     pub rust_module_configuration_microseconds: u128,
     pub loading_secret_scan_microseconds: u128,
     pub project_symbols_microseconds: u128,
+    pub node_module_index_microseconds: u128,
+    pub node_module_parse_calls: usize,
+    pub node_module_parse_microseconds: u128,
     pub node_project_context_microseconds: u128,
+    pub node_project_parse_calls: usize,
+    pub node_project_parse_microseconds: u128,
+    pub node_project_reused_documents: usize,
     pub object_input_context_microseconds: u128,
     pub csharp_model_context_microseconds: u128,
     pub csharp_rpc_context_microseconds: u128,
@@ -91,6 +99,9 @@ pub struct ScanProfile {
 pub struct FileAnalysisProfile {
     pub files: usize,
     pub total_microseconds: u128,
+    pub parse_calls: usize,
+    pub parse_microseconds: u128,
+    pub reused_documents: usize,
     pub parse_context_microseconds: u128,
     pub declarative_rules_microseconds: u128,
     pub symbol_rules_microseconds: u128,
@@ -101,6 +112,7 @@ pub struct FileAnalysisProfile {
     pub declarative_patterns_considered: usize,
     pub declarative_patterns_skipped: usize,
     pub declarative_patterns_executed: usize,
+    pub declarative_patterns_reused: usize,
 }
 
 pub(crate) fn scan_profiled(
@@ -739,17 +751,19 @@ pub(crate) fn scan_profiled(
     );
     let project_symbols_started = Instant::now();
     let node_modules_started = Instant::now();
+    let mut node_documents = NodeParseCache::default();
+    let mut node_module_parse = ParseTiming::default();
     let node_modules = std::sync::Arc::new(NodeModuleIndex::build(
         Some(&discovery.root),
         prepared
             .iter()
             .map(|file| (file.relative.as_str(), file.language, file.source.as_str())),
         node_metadata.iter().map(String::as_str),
+        &mut node_documents,
+        &mut node_module_parse,
     ));
-    trace_scan_phase(
-        "node_module_index",
-        node_modules_started.elapsed().as_micros(),
-    );
+    let node_module_index_microseconds = node_modules_started.elapsed().as_micros();
+    trace_scan_phase("node_module_index", node_module_index_microseconds);
     let project_symbols = ProjectSymbolEnvironment::from_sources(
         prepared
             .iter()
@@ -759,11 +773,15 @@ pub(crate) fn scan_profiled(
     let project_symbols_microseconds = project_symbols_started.elapsed().as_micros();
     trace_scan_phase("project_symbols", project_symbols_microseconds);
     let node_context_started = Instant::now();
+    let mut node_project_parse = ParseTiming::default();
     let node_context = NodeProjectContext::from_sources_with_modules(
         prepared
             .iter()
             .map(|file| (file.relative.as_str(), file.language, file.source.as_str())),
         node_modules.clone(),
+        &mut node_documents,
+        &mut node_project_parse,
+        |path| impact_plan.includes(path),
     )
     .with_pug_templates(
         node_pug_template_sources
@@ -938,6 +956,7 @@ pub(crate) fn scan_profiled(
     let worker_count = resolve_worker_count(options.jobs, analysis_prepared.len())?;
     let outcomes = analyze_prepared_files(
         &analysis_prepared,
+        Some(&Mutex::new(node_documents)),
         &compiled,
         &project_symbols,
         &secret_allowlist,
@@ -1073,6 +1092,7 @@ pub(crate) fn scan_profiled(
                     .collect();
                 let outcomes = analyze_prepared_files(
                     &projected_files,
+                    None,
                     &compiled,
                     &project_symbols,
                     &secret_allowlist,
@@ -1232,7 +1252,13 @@ pub(crate) fn scan_profiled(
         rust_module_configuration_microseconds,
         loading_secret_scan_microseconds,
         project_symbols_microseconds,
+        node_module_index_microseconds,
+        node_module_parse_calls: node_module_parse.calls,
+        node_module_parse_microseconds: node_module_parse.microseconds,
         node_project_context_microseconds,
+        node_project_parse_calls: node_project_parse.calls,
+        node_project_parse_microseconds: node_project_parse.microseconds,
+        node_project_reused_documents: node_project_parse.reused,
         object_input_context_microseconds,
         csharp_model_context_microseconds,
         csharp_rpc_context_microseconds,
@@ -1253,6 +1279,7 @@ pub(crate) fn scan_profiled(
 #[allow(clippy::too_many_arguments)]
 fn analyze_prepared_files(
     prepared: &[PreparedFile],
+    node_documents: Option<&Mutex<NodeParseCache>>,
     compiled: &BTreeMap<Language, Vec<CompiledRule>>,
     project_symbols: &ProjectSymbolEnvironment,
     secret_allowlist: &crate::secrets::SecretAllowlist,
@@ -1284,6 +1311,7 @@ fn analyze_prepared_files(
             .map(|file| {
                 scan_prepared_file(
                     file,
+                    node_documents,
                     compiled,
                     project_symbols,
                     secret_allowlist,
@@ -1326,6 +1354,7 @@ fn analyze_prepared_files(
                             index,
                             scan_prepared_file(
                                 file,
+                                node_documents,
                                 compiled,
                                 project_symbols,
                                 secret_allowlist,
@@ -1367,6 +1396,7 @@ fn analyze_prepared_files(
 #[allow(clippy::too_many_arguments)]
 fn scan_prepared_file(
     file: &PreparedFile,
+    node_documents: Option<&Mutex<NodeParseCache>>,
     compiled: &BTreeMap<Language, Vec<CompiledRule>>,
     project_symbols: &ProjectSymbolEnvironment,
     secret_allowlist: &crate::secrets::SecretAllowlist,
@@ -1390,11 +1420,15 @@ fn scan_prepared_file(
 ) -> ParseOutcome {
     let trace = std::env::var_os("MEHSCAN_TRACE_PHASES").is_some();
     let started = trace.then(Instant::now);
+    let cached_document = node_documents
+        .filter(|_| super::node_context::is_node_language(file.language))
+        .and_then(|documents| documents.lock().unwrap().take(&file.relative));
     let mut outcome = scan_source(
         &file.relative,
         &file.source,
         parser_language(file.language),
         file.language,
+        cached_document,
         compiled
             .get(&file.language)
             .expect("prepared file language has compiled rules"),
@@ -1547,6 +1581,9 @@ fn scan_prepared_file(
                 "language": file.language,
                 "source_bytes": file.source.len(),
                 "total_microseconds": started.elapsed().as_micros(),
+                "parse_calls": timing.parse.calls,
+                "parse_microseconds": timing.parse.microseconds,
+                "reused_documents": timing.parse.reused,
                 "parse_context_microseconds": timing.parse_context_microseconds,
                 "declarative_rules_microseconds": timing.declarative_rules_microseconds,
                 "symbol_rules_microseconds": timing.symbol_rules_microseconds,
@@ -1577,6 +1614,9 @@ fn add_file_timing(
     timing: crate::code::matcher::FileScanTiming,
 ) {
     aggregate.files += 1;
+    aggregate.parse_calls += timing.parse.calls;
+    aggregate.parse_microseconds += timing.parse.microseconds;
+    aggregate.reused_documents += timing.parse.reused;
     aggregate.parse_context_microseconds += timing.parse_context_microseconds;
     aggregate.declarative_rules_microseconds += timing.declarative_rules_microseconds;
     aggregate.symbol_rules_microseconds += timing.symbol_rules_microseconds;
@@ -1591,6 +1631,7 @@ fn add_file_timing(
     aggregate.postprocessing_microseconds += timing.postprocessing_microseconds;
     aggregate.declarative_patterns_considered += timing.declarative_patterns_considered;
     aggregate.declarative_patterns_skipped += timing.declarative_patterns_skipped;
+    aggregate.declarative_patterns_reused += timing.declarative_patterns_reused;
     aggregate.declarative_patterns_executed = aggregate
         .declarative_patterns_considered
         .saturating_sub(aggregate.declarative_patterns_skipped);

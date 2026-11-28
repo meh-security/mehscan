@@ -8,6 +8,8 @@ pub(crate) struct CompiledPattern {
     pub pattern: Pattern,
     pub specification: PatternSpec,
     pub required_source_text: Option<String>,
+    pub required_method: Option<String>,
+    pub shared_search: Option<usize>,
 }
 
 pub(crate) struct CompiledRule {
@@ -20,7 +22,7 @@ pub(crate) fn compile_for_language(
     language: Language,
 ) -> Result<Vec<CompiledRule>, EngineError> {
     let parser_language = parser_language(language);
-    rules
+    let mut compiled = rules
         .iter()
         .filter(|rule| rule.language == language && rule.match_spec.native_captures.is_empty())
         .map(|rule| {
@@ -50,10 +52,21 @@ pub(crate) fn compile_for_language(
                             )));
                         }
                     }
+                    let required_method = (matches!(
+                        language,
+                        Language::Javascript | Language::Typescript | Language::Tsx
+                    ) && rule.cwe.iter().any(|cwe| cwe == "CWE-89"))
+                    .then(|| super::sql_patterns::literal_method(&pattern, parser_language))
+                    .flatten()
+                    .map(str::to_string);
+                    let required_source_text = required_source_text(&specification.pattern)
+                        .or_else(|| required_method.clone());
                     Ok(CompiledPattern {
                         pattern,
                         specification: specification.clone(),
-                        required_source_text: required_source_text(&specification.pattern),
+                        required_source_text,
+                        required_method,
+                        shared_search: None,
                     })
                 })
                 .collect::<Result<Vec<_>, EngineError>>()?;
@@ -62,7 +75,9 @@ pub(crate) fn compile_for_language(
                 patterns,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    super::sql_patterns::assign_shared_searches(&mut compiled);
+    Ok(compiled)
 }
 
 fn required_source_text(pattern: &str) -> Option<String> {
@@ -168,6 +183,55 @@ mod tests {
                 .unwrap();
             assert!(!rule.match_spec.any.is_empty());
         }
+    }
+
+    #[test]
+    fn sql_literals_and_shared_shapes_preserve_rule_specific_captures() {
+        let rules = crate::rules::load_builtin_rules().unwrap();
+        let node = compile_for_language(&rules, Language::Typescript).unwrap();
+        let prisma = node
+            .iter()
+            .find(|rule| rule.rule.id == "typescript-database-query")
+            .unwrap();
+        for pattern in &prisma.patterns[4..] {
+            let method = pattern.required_method.as_deref().unwrap();
+            assert!(matches!(method, "$queryRawUnsafe" | "$executeRawUnsafe"));
+            assert_eq!(pattern.required_source_text.as_deref(), Some(method));
+        }
+
+        let php = compile_for_language(&rules, Language::Php).unwrap();
+        for index in 0..2 {
+            let pdo = &php
+                .iter()
+                .find(|rule| rule.rule.id == "php-pdo-query")
+                .unwrap()
+                .patterns[index];
+            let mysqli = &php
+                .iter()
+                .find(|rule| rule.rule.id == "php-mysqli-method-query")
+                .unwrap()
+                .patterns[index];
+            assert!(pdo.shared_search.is_some());
+            assert_eq!(pdo.shared_search, mysqli.shared_search);
+        }
+
+        let go = compile_for_language(&rules, Language::Go).unwrap();
+        let pgx = &go
+            .iter()
+            .find(|rule| rule.rule.id == "go-extended-pgx-query")
+            .unwrap()
+            .patterns[0];
+        let parameters = &go
+            .iter()
+            .find(|rule| rule.rule.id == "go-sql-parameterization")
+            .unwrap()
+            .patterns[0];
+        assert!(pgx.shared_search.is_some());
+        assert_eq!(pgx.shared_search, parameters.shared_search);
+        assert_ne!(
+            pgx.specification.captures,
+            parameters.specification.captures
+        );
     }
 
     #[test]

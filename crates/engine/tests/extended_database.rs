@@ -18,6 +18,56 @@ fn scan(label: &str, cases: &[(&str, &str)]) -> mehscan_core::ScanResult {
 }
 
 #[test]
+fn sequelize_parameterization_captures_effective_options() {
+    let result = scan(
+        "sequelize-options",
+        &[(
+            "options.js",
+            r#"
+const query = 'SELECT 1'
+const bind = [5]
+sequelize.query(query, { type: 'SELECT', bind: [1] })
+models.sequelize.query(query, { type: 'SELECT', 'replacements': [2] })
+sequelize.query(query, { bind: [0], bind: [3] })
+sequelize.query(query, { ...options, bind: [4] })
+sequelize.query(query, { bind })
+sequelize.query(query, { bind: [0], ...options })
+sequelize.query(query, { bind: [0], [unknownKey]: 'SELECT' })
+sequelize.query(query, { "bind'": [0], 'replacements"': [0] })
+sequelize.query(query, { type: 'SELECT' })
+"#,
+        )],
+    );
+    let mut parameters: Vec<_> = result
+        .evidence
+        .iter()
+        .filter(|item| item.rule_id == "javascript-sql-parameterization")
+        .map(|item| {
+            (
+                item.location.start.byte_offset,
+                item.captures["parameters"].text.as_str(),
+            )
+        })
+        .collect();
+    parameters.sort_unstable();
+    assert_eq!(
+        parameters
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        ["[1]", "[2]", "[3]", "[4]", "bind"],
+    );
+    assert_eq!(
+        result
+            .evidence
+            .iter()
+            .filter(|item| item.capability == Capability::DatabaseQuery)
+            .count(),
+        9,
+    );
+}
+
+#[test]
 fn repeated_sql_expression_identity_preserves_each_use_scope_and_file() {
     let source = "from sqlalchemy import text as raw\ndef allowed(q):\n    return raw(q)\ndef shadow(q, raw):\n    return raw(q)\ndef inner(q):\n    import sqlalchemy as local\n    return local.text(q)\ndef outside(q):\n    return local.text(q)\ndef sibling(q):\n    return raw(q)\ndef rebound(q):\n    raw = factory()\n    return raw(q)\n";
     let result = scan(

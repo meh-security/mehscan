@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::time::Instant;
 
 use ast_grep_core::tree_sitter::StrDoc;
-use ast_grep_core::{AstGrep, Node};
+use ast_grep_core::{AstGrep, Node, matcher::MatcherExt};
 use ast_grep_language::SupportLang;
 use mehscan_core::{
     Capability, Capture, Confidence, Evidence, EvidenceContext, EvidenceKind, Language,
@@ -22,6 +23,7 @@ use super::csharp_rpc::CsharpRpcProjectContext;
 use super::dotnet_project::DotnetProjectContext;
 use super::literals::LiteralEnvironment;
 use super::node_context::NodeProjectContext;
+use super::node_parse_cache::{ParseTiming, ParsedNodeDocument};
 use super::object_input::ObjectInputProjectContext;
 use super::reachability;
 use super::symbols::{FileSymbolEnvironment, ProjectSymbolEnvironment};
@@ -77,6 +79,7 @@ pub(crate) const NATIVE_PASS_NAMES: [&str; 24] = [
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FileScanTiming {
+    pub(super) parse: ParseTiming,
     pub parse_context_microseconds: u128,
     pub declarative_rules_microseconds: u128,
     pub symbol_rules_microseconds: u128,
@@ -86,6 +89,7 @@ pub(crate) struct FileScanTiming {
     pub postprocessing_microseconds: u128,
     pub declarative_patterns_considered: usize,
     pub declarative_patterns_skipped: usize,
+    pub declarative_patterns_reused: usize,
 }
 
 pub(crate) struct ScanDependencies<'a> {
@@ -113,11 +117,12 @@ pub(crate) struct ScanDependencies<'a> {
     pub build_symbols: &'a BTreeMap<String, bool>,
 }
 
-pub(crate) fn scan_source(
+pub(super) fn scan_source(
     path: &str,
     source: &str,
     parser_language: SupportLang,
     language: Language,
+    cached_document: Option<ParsedNodeDocument>,
     rules: &[CompiledRule],
     dependencies: ScanDependencies<'_>,
 ) -> ParseOutcome {
@@ -157,28 +162,36 @@ pub(crate) fn scan_source(
         dotnet_project_context,
         build_symbols,
     } = dependencies;
-    let document = match StrDoc::try_new(source, parser_language) {
-        Ok(document) => document,
-        Err(error) => {
-            let (secret_evidence, secret_suppressed) = scan_secrets_if_enabled(
-                scan_secrets,
-                path,
-                source,
-                &CommentRanges::default(),
-                secret_allowlist,
-            );
-            return ParseOutcome::Failed {
-                reason: error,
-                evidence: secret_evidence,
-                secret_suppressed,
-                timing: FileScanTiming {
-                    parse_context_microseconds: parse_started.elapsed().as_micros(),
-                    ..FileScanTiming::default()
-                },
-            };
+    let mut parse = ParseTiming::default();
+    let (ast, cached_issues) = if let Some(document) =
+        cached_document.filter(|document| *document.ast.lang() == parser_language)
+    {
+        parse.reused = 1;
+        (document.ast, Some(document.issues))
+    } else {
+        match parse.parse(source, parser_language) {
+            Ok(document) => (AstGrep::doc(document), None),
+            Err(error) => {
+                let (secret_evidence, secret_suppressed) = scan_secrets_if_enabled(
+                    scan_secrets,
+                    path,
+                    source,
+                    &CommentRanges::default(),
+                    secret_allowlist,
+                );
+                return ParseOutcome::Failed {
+                    reason: error,
+                    evidence: secret_evidence,
+                    secret_suppressed,
+                    timing: FileScanTiming {
+                        parse,
+                        parse_context_microseconds: parse_started.elapsed().as_micros(),
+                        ..FileScanTiming::default()
+                    },
+                };
+            }
         }
     };
-    let ast = AstGrep::doc(document);
     let root = ast.root();
     let kotlin_imports =
         (language == Language::Kotlin).then(|| super::kotlin::Imports::build(&root));
@@ -187,11 +200,12 @@ pub(crate) fn scan_source(
     let comments = CommentRanges::from_root(&root);
     let (secret_evidence, secret_suppressed) =
         scan_secrets_if_enabled(scan_secrets, path, source, &comments, secret_allowlist);
-    let parse_issue_ranges = root
-        .dfs()
-        .filter(|node| super::typescript_syntax::unsupported_error(node, language))
-        .map(|node| node.range())
-        .collect::<Vec<_>>();
+    let parse_issue_ranges = cached_issues.unwrap_or_else(|| {
+        root.dfs()
+            .filter(|node| super::typescript_syntax::unsupported_error(node, language))
+            .map(|node| node.range())
+            .collect::<Vec<_>>()
+    });
     let conditional = ConditionalRegions::from_source(language, source, build_symbols)
         .with_rust_cfg(language, &root);
     let literals = LiteralEnvironment::build(&root, language);
@@ -234,6 +248,11 @@ pub(crate) fn scan_source(
     let declarative_started = Instant::now();
     let mut declarative_patterns_considered = 0;
     let mut declarative_patterns_skipped = 0;
+    let mut declarative_patterns_reused = 0;
+    let mut shared_hits = BTreeMap::<usize, Option<Vec<Node<'_, StrDoc<SupportLang>>>>>::new();
+    let node_syntax = OnceCell::new();
+    let called_methods = OnceCell::new();
+    let matching_grammar = parser_language == crate::rules::parser_language(language);
     let mut extended_symbols = None;
     let mut database_receivers = None;
     let mut csharp_hash_receivers = None;
@@ -253,7 +272,56 @@ pub(crate) fn scan_source(
                 declarative_patterns_skipped += 1;
                 continue;
             }
-            for matched in root.find_all(&compiled_pattern.pattern) {
+            if matching_grammar
+                && compiled_pattern
+                    .required_method
+                    .as_ref()
+                    .is_some_and(|method| {
+                        !called_methods
+                            .get_or_init(|| {
+                                node_syntax
+                                    .get_or_init(|| {
+                                        super::node_file_syntax::NodeFileSyntax::new(&root)
+                                    })
+                                    .called_methods()
+                            })
+                            .contains(method)
+                    })
+            {
+                declarative_patterns_skipped += 1;
+                continue;
+            }
+            // Cache candidate nodes, so each consuming rule evaluates its own
+            // metavariable names and keeps its position in catalog order.
+            let (cached, mut record) = match compiled_pattern
+                .shared_search
+                .map(|id| shared_hits.entry(id))
+            {
+                Some(Entry::Occupied(entry)) => (entry.into_mut().as_ref(), None),
+                Some(Entry::Vacant(entry)) => (None, Some(entry.insert(Some(Vec::new())))),
+                None => (None, None),
+            };
+            let search = cached
+                .is_none()
+                .then(|| root.find_all(&compiled_pattern.pattern));
+            declarative_patterns_reused += usize::from(cached.is_some());
+            let reused = cached
+                .into_iter()
+                .flatten()
+                .filter_map(|node| compiled_pattern.pattern.match_node(node.clone()));
+            let fresh = search.into_iter().flatten().inspect(|matched| {
+                if let Some(slot) = record.as_deref_mut()
+                    && let Some(nodes) = slot
+                {
+                    if nodes.len() == 4096 {
+                        // Large hit sets fall back to normal streaming walks.
+                        *slot = None;
+                    } else {
+                        nodes.push(matched.get_node().clone());
+                    }
+                }
+            });
+            for matched in reused.chain(fresh) {
                 let range = matched.range();
                 if comments.is_in_comment(range.clone()) {
                     continue;
@@ -610,6 +678,28 @@ pub(crate) fn scan_source(
                 {
                     continue;
                 }
+                let sequelize_parameters = if matches!(
+                    compiled_rule.rule.id.as_str(),
+                    "javascript-sql-parameterization"
+                        | "typescript-sql-parameterization"
+                        | "tsx-sql-parameterization"
+                ) && compiled_pattern
+                    .specification
+                    .captures
+                    .get("parameters")
+                    .is_some_and(|name| name == "SEQUELIZE_OPTIONS")
+                {
+                    let Some(parameters) = matched
+                        .get_env()
+                        .get_match("SEQUELIZE_OPTIONS")
+                        .and_then(super::node_operands::sequelize_bound_parameters)
+                    else {
+                        continue;
+                    };
+                    Some(parameters)
+                } else {
+                    None
+                };
                 if !seen.insert(deduplication_key) {
                     continue;
                 }
@@ -662,17 +752,21 @@ pub(crate) fn scan_source(
                         }
                     }
                     let captured =
-                        matched
-                            .get_env()
-                            .get_match(variable_name)
-                            .cloned()
-                            .or_else(|| {
-                                matched
-                                    .get_env()
-                                    .get_multiple_matches(variable_name)
-                                    .into_iter()
-                                    .next()
-                            });
+                        if semantic_name == "parameters" && sequelize_parameters.is_some() {
+                            sequelize_parameters.clone()
+                        } else {
+                            matched
+                                .get_env()
+                                .get_match(variable_name)
+                                .cloned()
+                                .or_else(|| {
+                                    matched
+                                        .get_env()
+                                        .get_multiple_matches(variable_name)
+                                        .into_iter()
+                                        .next()
+                                })
+                        };
                     if let Some(node) = captured {
                         if php_context.is_some()
                             && matches!(
@@ -799,6 +893,7 @@ pub(crate) fn scan_source(
         finish_summary_pass(&compiled_rule.rule.id, rule_started);
     }
     let declarative_rules_microseconds = declarative_started.elapsed().as_micros();
+    drop(shared_hits);
 
     let symbol_started = Instant::now();
     // Declarative and symbol matches can name the same observation. Retain the
@@ -930,6 +1025,11 @@ pub(crate) fn scan_source(
     }
     let symbol_rules_microseconds = symbol_started.elapsed().as_micros();
     let summaries_started = Instant::now();
+    let node_syntax = super::node_context::is_node_language(language).then(|| {
+        node_syntax
+            .into_inner()
+            .unwrap_or_else(|| super::node_file_syntax::NodeFileSyntax::new(&root))
+    });
 
     if let Some(imports) = kotlin_imports.as_ref() {
         super::kotlin::sources(
@@ -971,16 +1071,19 @@ pub(crate) fn scan_source(
         summary_pass_started,
     );
     let summary_pass_started = start_summary_pass();
-    super::node_api_boundaries::add_boundaries(
-        path,
-        &root,
-        language,
-        &symbol_environment,
-        &comments,
-        &conditional,
-        &literals,
-        &mut evidence,
-    );
+    if let Some(syntax) = &node_syntax {
+        super::node_api_boundaries::add_boundaries(
+            path,
+            &root,
+            syntax,
+            language,
+            &symbol_environment,
+            &comments,
+            &conditional,
+            &literals,
+            &mut evidence,
+        );
+    }
     finish_summary_pass(
         "super::node_api_boundaries::add_boundaries",
         summary_pass_started,
@@ -1893,16 +1996,19 @@ pub(crate) fn scan_source(
         summary_pass_started,
     );
     let summary_pass_started = start_summary_pass();
-    super::node_browser::add_browser_observations(
-        path,
-        &root,
-        language,
-        vue_dom_refs,
-        &comments,
-        &conditional,
-        &literals,
-        &mut evidence,
-    );
+    if let Some(syntax) = &node_syntax {
+        super::node_browser::add_browser_observations(
+            path,
+            &root,
+            syntax,
+            language,
+            vue_dom_refs,
+            &comments,
+            &conditional,
+            &literals,
+            &mut evidence,
+        );
+    }
     finish_summary_pass(
         "super::node_browser::add_browser_observations",
         summary_pass_started,
@@ -1978,6 +2084,7 @@ pub(crate) fn scan_source(
         path,
         &root,
         language,
+        node_syntax.as_ref(),
         &symbol_environment,
         &native_api,
         php_context.as_ref(),
@@ -1997,6 +2104,7 @@ pub(crate) fn scan_source(
         &mut evidence,
     );
     finish_summary_pass("super::rust_open_options::add", summary_pass_started);
+    drop(node_syntax);
     let summary_pass_started = start_summary_pass();
     super::rust_context::annotate_rust_build_script(path, language, &mut evidence);
     finish_summary_pass(
@@ -2724,6 +2832,7 @@ pub(crate) fn scan_source(
     });
     let postprocessing_microseconds = postprocessing_started.elapsed().as_micros();
     let timing = FileScanTiming {
+        parse,
         parse_context_microseconds,
         declarative_rules_microseconds,
         symbol_rules_microseconds,
@@ -2733,6 +2842,7 @@ pub(crate) fn scan_source(
         postprocessing_microseconds,
         declarative_patterns_considered,
         declarative_patterns_skipped,
+        declarative_patterns_reused,
     };
     if parse_issue_ranges.is_empty() {
         ParseOutcome::Parsed {

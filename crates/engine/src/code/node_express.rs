@@ -629,16 +629,20 @@ fn request_type_alias(node: Node<'_, StrDoc<SupportLang>>, types: &RequestTypes)
 
 /// Exact imported response types and contextual RequestHandler parameters.
 /// Route registration supplies the corresponding identity for untyped JS.
-pub(super) fn typed_response_bindings(
-    root: &Node<'_, StrDoc<SupportLang>>,
+pub(super) fn typed_response_bindings<'tree>(
+    root: &Node<'tree, StrDoc<SupportLang>>,
+    scopes: &[Node<'tree, StrDoc<SupportLang>>],
 ) -> BTreeMap<usize, Vec<String>> {
     let types = express_types(root);
     let mut bindings = BTreeMap::new();
-    for function in root.dfs().filter(|n| is_function_scope(n.kind().as_ref())) {
+    for function in scopes
+        .iter()
+        .filter(|n| is_function_scope(n.kind().as_ref()))
+    {
         let Some(parameters) = function.field("parameters") else {
             continue;
         };
-        let contextual = contextual_request_handler_type(&function)
+        let contextual = contextual_request_handler_type(function)
             .is_some_and(|n| is_request_handler_type(&n.text(), &types));
         for (index, parameter) in parameters.children().filter(|n| n.is_named()).enumerate() {
             let typed = parameter.field("type").is_some_and(|n| {

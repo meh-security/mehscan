@@ -7,8 +7,9 @@ pub(crate) use returned_fields::ReturnedObject;
 #[path = "node_http_effects.rs"]
 mod http_effects;
 
-use ast_grep_core::tree_sitter::StrDoc;
-use ast_grep_core::{AstGrep, Node};
+#[cfg(test)]
+use ast_grep_core::AstGrep;
+use ast_grep_core::{Node, tree_sitter::StrDoc};
 use ast_grep_language::SupportLang;
 use mehscan_core::{
     Capability, Capture, Confidence, Evidence, EvidenceContext, EvidenceKind, HttpRouteAccess,
@@ -21,6 +22,7 @@ use super::comments::CommentRanges;
 use super::conditional::ConditionalRegions;
 use super::context::enclosing_symbol;
 use super::literals::LiteralEnvironment;
+use super::node_parse_cache::{NodeParseCache, ParseTiming, ParsedNodeDocument};
 use super::reachability;
 
 const DUPLICATE_KEY_ENGINE: &str = "ast-grep 0.45.1 + duplicate-key-object-mutation";
@@ -365,17 +367,29 @@ impl NodeProjectContext {
         sources: impl Iterator<Item = (&'a str, Language, &'a str)>,
     ) -> Self {
         let sources = sources.collect::<Vec<_>>();
+        let mut documents = NodeParseCache::default();
         let modules = std::sync::Arc::new(super::node_modules::NodeModuleIndex::build(
             None,
             sources.iter().copied(),
             std::iter::empty(),
+            &mut documents,
+            &mut ParseTiming::default(),
         ));
-        Self::from_sources_with_modules(sources.into_iter(), modules)
+        Self::from_sources_with_modules(
+            sources.into_iter(),
+            modules,
+            &mut documents,
+            &mut ParseTiming::default(),
+            |_| false,
+        )
     }
 
-    pub(crate) fn from_sources_with_modules<'a>(
+    pub(super) fn from_sources_with_modules<'a>(
         sources: impl Iterator<Item = (&'a str, Language, &'a str)>,
         modules: std::sync::Arc<super::node_modules::NodeModuleIndex>,
+        documents: &mut NodeParseCache,
+        parse_timing: &mut ParseTiming,
+        retain_for_analysis: impl Fn(&str) -> bool,
     ) -> Self {
         let sources = sources
             .filter(|(_, language, _)| is_node_language(*language))
@@ -398,18 +412,27 @@ impl NodeProjectContext {
                 || source.contains("require(\"mongodb\")")
                 || source.contains("from 'mongodb'")
                 || source.contains("from \"mongodb\"");
-            trace.step(path, "parse");
-            let Ok(document) = StrDoc::try_new(source, parser_language(*language)) else {
-                trace.finish();
-                continue;
+            let document = if let Some(document) = documents.take(path) {
+                parse_timing.reused += 1;
+                document
+            } else {
+                trace.step(path, "parse");
+                let Ok(doc) = parse_timing.parse(source, crate::rules::parser_language(*language))
+                else {
+                    trace.finish();
+                    continue;
+                };
+                trace.step(path, "parse_validation");
+                ParsedNodeDocument::new(doc, *language)
             };
-            let ast = AstGrep::doc(document);
-            let root = ast.root();
-            trace.step(path, "parse_validation");
-            if super::typescript_syntax::has_unsupported_errors(&root, *language) {
+            if !document.issues.is_empty() {
                 trace.finish();
+                if retain_for_analysis(path) {
+                    documents.retain(path, document);
+                }
                 continue;
             }
+            let root = document.ast.root();
             trace.step(path, "owner_guards");
             collect_owner_field_overwrite_guards(source, &mut context.owner_field_overwrite_guards);
             trace.step(path, "exported_functions");
@@ -480,11 +503,13 @@ impl NodeProjectContext {
             }
             trace.finish();
             if needs_project_context(source) {
-                route_sources.push((*path, ast, imports));
+                route_sources.push((*path, document, imports));
+            } else if retain_for_analysis(path) {
+                documents.retain(path, document);
             }
         }
-        for (path, ast, imports) in route_sources {
-            let root = ast.root();
+        for (path, document, imports) in route_sources {
+            let root = document.ast.root();
             trace.step(path, "express_routes");
             collect_express_routes(
                 path,
@@ -496,6 +521,9 @@ impl NodeProjectContext {
             trace.step(path, "sensitive_model_fields");
             collect_sensitive_model_fields(&root, &mut context.sensitive_model_fields);
             trace.finish();
+            if retain_for_analysis(path) {
+                documents.retain(path, document);
+            }
         }
         for routes in context.routes_by_handler.values_mut() {
             routes.sort_by(|left, right| {
@@ -3818,17 +3846,37 @@ fn external_sink_api(callee: &str, imports: &BTreeMap<String, ImportTarget>) -> 
 
 /// File-owned package and mutation indices for direct filesystem observations.
 /// Raw spelling rules must obey the same ownership gate as helper summaries.
-pub(super) fn filesystem_calls<'a>(
+fn filesystem_calls<'a>(
     path: &str,
     root: &Node<'a, StrDoc<SupportLang>>,
+) -> BTreeMap<(usize, usize), String> {
+    filesystem_calls_in(path, root.dfs(), root.dfs(), SummaryBindingIndex::new(root))
+}
+
+pub(super) fn indexed_filesystem_calls(
+    path: &str,
+    syntax: &super::node_file_syntax::NodeFileSyntax<'_>,
+) -> BTreeMap<(usize, usize), String> {
+    filesystem_calls_in(
+        path,
+        syntax.binding_nodes().cloned(),
+        syntax.calls.iter().cloned(),
+        SummaryBindingIndex::from_nodes(syntax.binding_nodes().cloned()),
+    )
+}
+
+fn filesystem_calls_in<'a>(
+    path: &str,
+    binding_nodes: impl Iterator<Item = Node<'a, StrDoc<SupportLang>>>,
+    call_nodes: impl Iterator<Item = Node<'a, StrDoc<SupportLang>>>,
+    bindings: SummaryBindingIndex,
 ) -> BTreeMap<(usize, usize), String> {
     type Key = (usize, usize, String);
     type Decl<'a> = (Node<'a, StrDoc<SupportLang>>, Option<ImportTarget>);
     let key =
         |n: &Node<'_, StrDoc<SupportLang>>| (n.range().start, n.range().end, n.kind().into_owned());
     let mut declarations = BTreeMap::<String, BTreeMap<Key, Vec<Decl<'a>>>>::new();
-    let bindings = SummaryBindingIndex::new(root);
-    for node in root.dfs() {
+    for node in binding_nodes {
         let kind = node.kind();
         if kind.as_ref() == "import_statement" || kind.as_ref() == "variable_declarator" {
             let imported = javascript_imports_raw(path, &node);
@@ -3890,7 +3938,7 @@ pub(super) fn filesystem_calls<'a>(
             }
         }
     }
-    root.dfs()
+    call_nodes
         .filter_map(call_site)
         .filter_map(|call| {
             let callee = compact(&call.callee);
@@ -4196,8 +4244,12 @@ struct SummaryBindingIndex {
 
 impl SummaryBindingIndex {
     fn new(root: &Node<'_, StrDoc<SupportLang>>) -> Self {
+        Self::from_nodes(root.dfs())
+    }
+
+    fn from_nodes<'a>(nodes: impl Iterator<Item = Node<'a, StrDoc<SupportLang>>>) -> Self {
         let mut index = Self::default();
-        for node in root.dfs() {
+        for node in nodes {
             let declaration = matches!(
                 node.kind().as_ref(),
                 "variable_declarator" | "function_declaration"
@@ -7223,20 +7275,11 @@ fn resolve_module(importer: &str, imported: &str) -> Option<String> {
     module_path(&segments.join("/"))
 }
 
-fn is_node_language(language: Language) -> bool {
+pub(super) fn is_node_language(language: Language) -> bool {
     matches!(
         language,
         Language::Javascript | Language::Typescript | Language::Tsx
     )
-}
-
-fn parser_language(language: Language) -> SupportLang {
-    match language {
-        Language::Javascript => SupportLang::JavaScript,
-        Language::Typescript => SupportLang::TypeScript,
-        Language::Tsx => SupportLang::Tsx,
-        _ => unreachable!(),
-    }
 }
 
 fn language_rule(language: Language, suffix: &str) -> &'static str {

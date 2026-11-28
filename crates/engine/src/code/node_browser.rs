@@ -13,7 +13,10 @@ use super::comments::CommentRanges;
 use super::conditional::ConditionalRegions;
 use super::context::enclosing_symbol;
 use super::literals::LiteralEnvironment;
+use super::node_file_syntax::NodeFileSyntax;
 use super::reachability;
+
+type Ast<'tree> = Node<'tree, StrDoc<SupportLang>>;
 
 const BROWSER_ENGINE: &str = "ast-grep 0.45.1 + bounded-browser-boundary";
 
@@ -46,7 +49,7 @@ pub(crate) fn unverified_dompurify_binding(root: &Node<'_, StrDoc<SupportLang>>)
     }) {
         return true;
     }
-    let bindings = imported_default_or_required_bindings(root, &["dompurify"]);
+    let bindings = imported_default_or_required_bindings(root.dfs(), &["dompurify"]);
     if bindings.is_empty() {
         return false;
     }
@@ -152,8 +155,12 @@ pub(crate) fn accepts_angular_trust_bypass(
     root: &Node<'_, StrDoc<SupportLang>>,
     receiver: &Node<'_, StrDoc<SupportLang>>,
 ) -> bool {
-    let sanitizer_types =
-        imported_named_bindings(root, &["@angular/platform-browser"], "DomSanitizer");
+    let sanitizer_types = imported_named_bindings(
+        root.dfs()
+            .filter(|node| node.kind().as_ref() == "import_statement"),
+        &["@angular/platform-browser"],
+        "DomSanitizer",
+    );
     if sanitizer_types.is_empty() {
         return false;
     }
@@ -182,7 +189,7 @@ pub(crate) fn restricted_html_control(
     let Some(receiver) = callee.strip_suffix(".sanitize") else {
         return false;
     };
-    let bindings = imported_default_or_required_bindings(root, &["dompurify"]);
+    let bindings = imported_default_or_required_bindings(root.dfs(), &["dompurify"]);
     if !bindings.contains(receiver)
         || sanitizer_parameter_shadows(value, receiver)
         || unverified_dompurify_binding(root)
@@ -246,9 +253,10 @@ pub(crate) fn restricted_html_control(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn add_browser_observations<'tree>(
+pub(super) fn add_browser_observations<'tree>(
     path: &str,
     root: &Node<'tree, StrDoc<SupportLang>>,
+    syntax: &NodeFileSyntax<'tree>,
     language: Language,
     vue_templates: Option<&BTreeMap<String, Capture>>,
     comments: &CommentRanges,
@@ -256,35 +264,33 @@ pub(crate) fn add_browser_observations<'tree>(
     literals: &LiteralEnvironment<'tree, StrDoc<SupportLang>>,
     evidence: &mut Vec<Evidence>,
 ) {
-    if !matches!(
-        language,
-        Language::Javascript | Language::Typescript | Language::Tsx
-    ) {
-        return;
-    }
-
-    let shadowed_globals = shadowed_browser_globals(root);
-    let message_data = message_data_ranges(root, &shadowed_globals);
-    let socket_data = socket_data_ranges(root);
-    let response_data = fetch_response_data_ranges(root);
-    let dom_bindings = dom_bindings(root, &shadowed_globals);
+    let shadowed_globals = shadowed_browser_globals(syntax);
+    let message_data = message_data_ranges(syntax, &shadowed_globals);
+    let socket_data = socket_data_ranges(syntax);
+    let response_bindings = fetch_response_bindings(&syntax.variables);
+    let response_data = fetch_response_data_ranges(&syntax.members, &response_bindings);
+    let dom_bindings = dom_bindings(&syntax.variables, &shadowed_globals);
     let vue_refs = vue_templates
-        .map(|templates| super::vue::resolved_dom_refs(root, templates))
+        .map(|templates| super::vue::resolved_dom_refs(syntax, templates))
         .unwrap_or_default();
-    let react_refs = react_ref_targets(root);
-    let react_factories = react_factories(root);
+    let react_refs = react_ref_targets(syntax);
+    let react_factories = react_factories(&syntax.imports);
     let lit_unsafe_html = imported_named_bindings(
-        root,
+        syntax.imports.iter().cloned(),
         &[
             "lit/directives/unsafe-html.js",
             "lit-html/directives/unsafe-html.js",
         ],
         "unsafeHTML",
     );
-    let vue_factories = imported_named_bindings(root, &["vue"], "h");
-    let jquery_factories = imported_default_or_required_bindings(root, &["jquery"]);
-    let solid_runtime = imports_module(root, "solid-js");
-    let react_state = untrusted_react_state_fields(root, &response_data);
+    let vue_factories = imported_named_bindings(syntax.imports.iter().cloned(), &["vue"], "h");
+    let jquery_factories = imported_default_or_required_bindings(
+        syntax.imports.iter().chain(&syntax.variables).cloned(),
+        &["jquery"],
+    );
+    let solid_runtime = imports_module(&syntax.imports, "solid-js");
+    let react_state =
+        untrusted_react_state_fields(&syntax.calls, &response_bindings, &response_data);
 
     for node in root.dfs() {
         let kind = node.kind();
@@ -590,7 +596,7 @@ pub(crate) fn add_browser_observations<'tree>(
                 );
             }
 
-            if let Some(request_data) = credentialed_xhr_sink(&node, root) {
+            if let Some(request_data) = credentialed_xhr_sink(&node, syntax) {
                 push_observation(
                     path,
                     language,
@@ -887,7 +893,7 @@ pub(crate) fn add_browser_observations<'tree>(
     }
     add_decoded_storage_sources(
         path,
-        root,
+        syntax,
         language,
         &shadowed_globals,
         comments,
@@ -898,6 +904,7 @@ pub(crate) fn add_browser_observations<'tree>(
     add_message_origin_validations(
         path,
         root,
+        &message_data,
         language,
         comments,
         conditional,
@@ -915,7 +922,7 @@ pub(crate) fn add_browser_observations<'tree>(
 #[allow(clippy::too_many_arguments)]
 fn add_decoded_storage_sources<'tree>(
     path: &str,
-    root: &Node<'tree, StrDoc<SupportLang>>,
+    syntax: &NodeFileSyntax<'tree>,
     language: Language,
     shadowed_globals: &BTreeSet<String>,
     comments: &CommentRanges,
@@ -923,11 +930,11 @@ fn add_decoded_storage_sources<'tree>(
     literals: &LiteralEnvironment<'tree, StrDoc<SupportLang>>,
     evidence: &mut Vec<Evidence>,
 ) {
-    let decoders = jwt_decode_factories(root);
+    let decoders = jwt_decode_factories(&syntax.imports);
     if decoders.is_empty() {
         return;
     }
-    for function in root.dfs().filter(is_function) {
+    for function in syntax.scopes.iter().filter(|node| is_function(node)) {
         let storage_bindings = function
             .dfs()
             .filter(|node| {
@@ -1045,12 +1052,9 @@ fn vue_operation_ref<'tree, 'a>(
     (!super::vue::ref_shadowed(node, name)).then_some((name.as_str(), binding))
 }
 
-fn jwt_decode_factories(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<String> {
+fn jwt_decode_factories(imports: &[Ast<'_>]) -> BTreeSet<String> {
     let mut decoders = BTreeSet::new();
-    for import in root
-        .dfs()
-        .filter(|node| node.kind().as_ref() == "import_statement")
-    {
+    for import in imports {
         let text = import.text();
         let Some((clause, module)) = text
             .trim()
@@ -1152,7 +1156,7 @@ fn storage_source<'tree>(
     Some((canonical, call.clone()))
 }
 
-fn shadowed_browser_globals(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<String> {
+fn shadowed_browser_globals(syntax: &NodeFileSyntax<'_>) -> BTreeSet<String> {
     const GLOBALS: [&str; 10] = [
         "window",
         "document",
@@ -1165,7 +1169,10 @@ fn shadowed_browser_globals(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<St
         "addEventListener",
         "Document",
     ];
-    root.dfs()
+    syntax
+        .variables
+        .iter()
+        .chain(&syntax.scopes)
         .filter_map(|node| match node.kind().as_ref() {
             "variable_declarator" | "function_declaration" | "class_declaration" => {
                 node.field("name")
@@ -1192,11 +1199,11 @@ fn starts_with_shadowed_global(observed: &str, shadowed: &BTreeSet<String>) -> b
 }
 
 fn message_data_ranges(
-    root: &Node<'_, StrDoc<SupportLang>>,
+    syntax: &NodeFileSyntax<'_>,
     shadowed_globals: &BTreeSet<String>,
 ) -> BTreeSet<usize> {
     let mut ranges = BTreeSet::new();
-    for node in root.dfs() {
+    for node in syntax.calls.iter().chain(&syntax.writes) {
         if node.kind().as_ref() == "call_expression" {
             let Some(callee) = node.field("function") else {
                 continue;
@@ -1264,10 +1271,10 @@ fn collect_message_callback_data(
     }
 }
 
-fn socket_data_ranges(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<usize> {
-    let sockets = root
-        .dfs()
-        .filter(|node| node.kind().as_ref() == "variable_declarator")
+fn socket_data_ranges(syntax: &NodeFileSyntax<'_>) -> BTreeSet<usize> {
+    let sockets = syntax
+        .variables
+        .iter()
         .filter_map(|declaration| {
             let name = declaration.field("name")?;
             let value = normalized(&declaration.field("value")?.text());
@@ -1278,8 +1285,12 @@ fn socket_data_ranges(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<usize> {
         })
         .collect::<BTreeSet<_>>();
     let mut ranges = BTreeSet::new();
-    for call in root
-        .dfs()
+    if sockets.is_empty() {
+        return ranges;
+    }
+    for call in syntax
+        .calls
+        .iter()
         .filter(|node| node.kind().as_ref() == "call_expression")
     {
         let Some(callee) = call.field("function") else {
@@ -1338,17 +1349,19 @@ fn collect_callback_parameter_members(
     }
 }
 
-fn fetch_response_data_ranges(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<usize> {
-    let responses = fetch_response_bindings(root);
-    root.dfs()
-        .filter(|node| {
-            matches!(
-                node.kind().as_ref(),
-                "member_expression" | "subscript_expression"
-            )
-        })
+type ResponseBindings = BTreeSet<(Option<(usize, usize)>, String)>;
+
+fn fetch_response_data_ranges(
+    members: &[Ast<'_>],
+    responses: &ResponseBindings,
+) -> BTreeSet<usize> {
+    if responses.is_empty() {
+        return BTreeSet::new();
+    }
+    members
+        .iter()
         .filter_map(|member| {
-            let scope = nearest_function_range(&member).map(|range| (range.start, range.end));
+            let scope = nearest_function_range(member).map(|range| (range.start, range.end));
             let observed = normalized(&member.text());
             responses
                 .iter()
@@ -1360,15 +1373,12 @@ fn fetch_response_data_ranges(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<
         .collect()
 }
 
-fn fetch_response_bindings(
-    root: &Node<'_, StrDoc<SupportLang>>,
-) -> BTreeSet<(Option<(usize, usize)>, String)> {
-    let declarations = root
-        .dfs()
-        .filter(|node| node.kind().as_ref() == "variable_declarator")
+fn fetch_response_bindings(variables: &[Ast<'_>]) -> ResponseBindings {
+    let declarations = variables
+        .iter()
         .filter_map(|declaration| {
             Some((
-                nearest_function_range(&declaration).map(|range| (range.start, range.end)),
+                nearest_function_range(declaration).map(|range| (range.start, range.end)),
                 normalized(&declaration.field("name")?.text()),
                 normalized(&declaration.field("value")?.text()),
             ))
@@ -1394,13 +1404,16 @@ fn fetch_response_bindings(
 }
 
 fn untrusted_react_state_fields(
-    root: &Node<'_, StrDoc<SupportLang>>,
+    calls: &[Ast<'_>],
+    response_bindings: &ResponseBindings,
     response_data: &BTreeSet<usize>,
 ) -> BTreeSet<String> {
-    let response_bindings = fetch_response_bindings(root);
     let mut fields = BTreeSet::new();
-    for call in root
-        .dfs()
+    if response_data.is_empty() && response_bindings.is_empty() {
+        return fields;
+    }
+    for call in calls
+        .iter()
         .filter(|node| node.kind().as_ref() == "call_expression")
     {
         let Some(callee) = call.field("function") else {
@@ -1415,7 +1428,7 @@ fn untrusted_react_state_fields(
         else {
             continue;
         };
-        let scope = nearest_function_range(&call).map(|range| (range.start, range.end));
+        let scope = nearest_function_range(call).map(|range| (range.start, range.end));
         for pair in object
             .children()
             .filter(|child| child.kind().as_ref() == "pair")
@@ -1462,12 +1475,9 @@ fn identifier_within(node: Node<'_, StrDoc<SupportLang>>) -> Option<String> {
         .map(|child| child.text().into_owned())
 }
 
-fn dom_bindings(
-    root: &Node<'_, StrDoc<SupportLang>>,
-    shadowed_globals: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    root.dfs()
-        .filter(|node| node.kind().as_ref() == "variable_declarator")
+fn dom_bindings(variables: &[Ast<'_>], shadowed_globals: &BTreeSet<String>) -> BTreeSet<String> {
+    variables
+        .iter()
         .filter_map(|node| {
             let name = node.field("name")?;
             let value = node.field("value")?;
@@ -1479,14 +1489,16 @@ fn dom_bindings(
         .collect()
 }
 
-fn react_ref_targets(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<String> {
-    root.dfs()
-        .filter(|node| {
-            matches!(
-                node.kind().as_ref(),
-                "variable_declarator" | "assignment_expression"
-            )
-        })
+fn react_ref_targets(syntax: &NodeFileSyntax<'_>) -> BTreeSet<String> {
+    syntax
+        .variables
+        .iter()
+        .chain(
+            syntax
+                .writes
+                .iter()
+                .filter(|node| node.kind().as_ref() == "assignment_expression"),
+        )
         .filter_map(|assignment| {
             let target = assignment
                 .field("name")
@@ -1591,6 +1603,9 @@ fn jquery_html_sink<'tree>(
     call: &Node<'tree, StrDoc<SupportLang>>,
     factories: &BTreeSet<String>,
 ) -> Option<Node<'tree, StrDoc<SupportLang>>> {
+    if factories.is_empty() {
+        return None;
+    }
     let callee = normalized(&call.field("function")?.text());
     let (receiver, method) = callee.rsplit_once('.')?;
     if !matches!(
@@ -1685,7 +1700,7 @@ fn url_attribute_call_sink<'tree>(
 
 fn credentialed_xhr_sink<'tree>(
     call: &Node<'tree, StrDoc<SupportLang>>,
-    root: &Node<'tree, StrDoc<SupportLang>>,
+    syntax: &NodeFileSyntax<'tree>,
 ) -> Option<Node<'tree, StrDoc<SupportLang>>> {
     let callee = normalized(&call.field("function")?.text());
     let (receiver, method) = callee.rsplit_once('.')?;
@@ -1693,9 +1708,8 @@ fn credentialed_xhr_sink<'tree>(
         return None;
     }
     let scope = nearest_function_range(call)?;
-    let xhr = root.dfs().any(|node| {
-        node.kind().as_ref() == "variable_declarator"
-            && node.range().start >= scope.start
+    let xhr = syntax.variables.iter().any(|node| {
+        node.range().start >= scope.start
             && node.range().end <= scope.end
             && node.range().end <= call.range().start
             && node
@@ -1708,7 +1722,7 @@ fn credentialed_xhr_sink<'tree>(
     if !xhr {
         return None;
     }
-    let credentialed = root.dfs().any(|node| {
+    let credentialed = syntax.writes.iter().chain(&syntax.calls).any(|node| {
         node.range().start >= scope.start
             && node.range().end <= scope.end
             && node.range().end <= call.range().start
@@ -1757,29 +1771,24 @@ fn wildcard_postmessage_sink<'tree>(
         .then(|| arguments[0].clone())
 }
 
-fn imports_module(root: &Node<'_, StrDoc<SupportLang>>, expected: &str) -> bool {
-    root.dfs()
-        .filter(|node| node.kind().as_ref() == "import_statement")
-        .any(|node| {
-            node.text()
-                .trim()
-                .strip_prefix("import ")
-                .and_then(|rest| rest.rsplit_once(" from "))
-                .and_then(|(_, module)| exact_quoted(module.trim().trim_end_matches(';')))
-                == Some(expected)
-        })
+fn imports_module(imports: &[Ast<'_>], expected: &str) -> bool {
+    imports.iter().any(|node| {
+        node.text()
+            .trim()
+            .strip_prefix("import ")
+            .and_then(|rest| rest.rsplit_once(" from "))
+            .and_then(|(_, module)| exact_quoted(module.trim().trim_end_matches(';')))
+            == Some(expected)
+    })
 }
 
-pub(super) fn imported_named_bindings(
-    root: &Node<'_, StrDoc<SupportLang>>,
+pub(super) fn imported_named_bindings<'tree>(
+    imports: impl Iterator<Item = Ast<'tree>>,
     modules: &[&str],
     exported: &str,
 ) -> BTreeSet<String> {
     let mut bindings = BTreeSet::new();
-    for import in root
-        .dfs()
-        .filter(|node| node.kind().as_ref() == "import_statement")
-    {
+    for import in imports {
         let text = import.text();
         let Some((clause, module)) = text
             .trim()
@@ -1811,12 +1820,12 @@ pub(super) fn imported_named_bindings(
     bindings
 }
 
-fn imported_default_or_required_bindings(
-    root: &Node<'_, StrDoc<SupportLang>>,
+fn imported_default_or_required_bindings<'tree>(
+    nodes: impl Iterator<Item = Ast<'tree>>,
     modules: &[&str],
 ) -> BTreeSet<String> {
     let mut bindings = BTreeSet::new();
-    for node in root.dfs() {
+    for node in nodes {
         if node.kind().as_ref() == "import_statement" {
             let text = node.text();
             let Some((clause, module)) = text
@@ -1923,13 +1932,16 @@ fn jsx_attribute_element_name(attribute: &Node<'_, StrDoc<SupportLang>>) -> Opti
 fn add_message_origin_validations<'tree>(
     path: &str,
     root: &Node<'tree, StrDoc<SupportLang>>,
+    message_data: &BTreeSet<usize>,
     language: Language,
     comments: &CommentRanges,
     conditional: &ConditionalRegions,
     literals: &LiteralEnvironment<'tree, StrDoc<SupportLang>>,
     evidence: &mut Vec<Evidence>,
 ) {
-    let message_data = message_data_ranges(root, &shadowed_browser_globals(root));
+    if message_data.is_empty() {
+        return;
+    }
     for comparison in root
         .dfs()
         .filter(|node| node.kind().as_ref() == "binary_expression")
@@ -2096,12 +2108,9 @@ fn jsx_attribute_content<'tree>(
     }
 }
 
-fn react_factories(root: &Node<'_, StrDoc<SupportLang>>) -> BTreeSet<String> {
+fn react_factories(imports: &[Ast<'_>]) -> BTreeSet<String> {
     let mut factories = BTreeSet::new();
-    for import in root
-        .dfs()
-        .filter(|node| node.kind().as_ref() == "import_statement")
-    {
+    for import in imports {
         let text = import.text();
         let Some((clause, module)) = text
             .trim()
@@ -2420,8 +2429,10 @@ mod tests {
         let doc = StrDoc::try_new(source, SupportLang::JavaScript).expect("javascript");
         let ast = AstGrep::doc(doc);
         let root = ast.root();
-        let response = fetch_response_data_ranges(&root);
-        let state = untrusted_react_state_fields(&root, &response);
+        let syntax = NodeFileSyntax::new(&root);
+        let bindings = fetch_response_bindings(&syntax.variables);
+        let response = fetch_response_data_ranges(&syntax.members, &bindings);
+        let state = untrusted_react_state_fields(&syntax.calls, &bindings, &response);
         assert_eq!(
             state,
             [

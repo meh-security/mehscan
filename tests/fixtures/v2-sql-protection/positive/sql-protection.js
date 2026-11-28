@@ -1,3 +1,3 @@
 function review(models, query, email) {
-  return models.sequelize.query(query, { bind: [email], type: "select" });
+  return models.sequelize.query(query, { type: "select", bind: [email] });
 }

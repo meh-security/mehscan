@@ -69,22 +69,10 @@
   cwe: [CWE-89]
   match: &javascript_parameterization_match
     any:
-      - pattern: 'sequelize.query($QUERY, { bind: $VALUES, $$$OPTIONS })'
-        captures: { query: QUERY, parameters: VALUES }
-      - pattern: 'sequelize.query($QUERY, { bind: $VALUES })'
-        captures: { query: QUERY, parameters: VALUES }
-      - pattern: '$DATABASE.sequelize.query($QUERY, { bind: $VALUES, $$$OPTIONS })'
-        captures: { database: DATABASE, query: QUERY, parameters: VALUES }
-      - pattern: '$DATABASE.sequelize.query($QUERY, { bind: $VALUES })'
-        captures: { database: DATABASE, query: QUERY, parameters: VALUES }
-      - pattern: 'sequelize.query($QUERY, { replacements: $VALUES, $$$OPTIONS })'
-        captures: { query: QUERY, parameters: VALUES }
-      - pattern: 'sequelize.query($QUERY, { replacements: $VALUES })'
-        captures: { query: QUERY, parameters: VALUES }
-      - pattern: '$DATABASE.sequelize.query($QUERY, { replacements: $VALUES, $$$OPTIONS })'
-        captures: { database: DATABASE, query: QUERY, parameters: VALUES }
-      - pattern: '$DATABASE.sequelize.query($QUERY, { replacements: $VALUES })'
-        captures: { database: DATABASE, query: QUERY, parameters: VALUES }
+      - pattern: sequelize.query($QUERY, $SEQUELIZE_OPTIONS)
+        captures: { query: QUERY, parameters: SEQUELIZE_OPTIONS }
+      - pattern: $DATABASE.sequelize.query($QUERY, $SEQUELIZE_OPTIONS)
+        captures: { database: DATABASE, query: QUERY, parameters: SEQUELIZE_OPTIONS }
       - pattern: pool.query($QUERY, $VALUES)
         captures: { query: QUERY, parameters: VALUES }
       - pattern: connection.query($QUERY, $VALUES)

@@ -1,0 +1,29 @@
+{
+  "corpus": {
+    "repository": "https://github.com/juice-shop/juice-shop.git",
+    "commit": "1618a611b173b4bf114028e6e02549950606e29d",
+    "tree": "339d8833f7111ee1f4ca91fe568d63cb973f2274"
+  },
+  "scanner": {
+    "repository": "meh-security/mehscan",
+    "tag": "v0.19.1",
+    "commit": "8783f3930b81b62e6cfd83ddadab441d16f90773",
+    "archive": "mehscan-v0.19.1-linux-x86_64.zip",
+    "archive_sha256": "5b95c3268499cc6f45a1e9307bc5de5a194f3076a332c049d4139f9cb68397ee",
+    "binary_sha256": "afcbd360e5379f082e2727b16f3fe29b5d21649ef3d1130ace4cb63115a4903f"
+  },
+  "repository_key": "benchmark:juice-shop",
+  "reference": {
+    "attempted_files": 391,
+    "parse_failures": 39,
+    "evidence_records": 870,
+    "security_paths": 77,
+    "review_count": 119,
+    "output_sha256": {
+      "scan.json": "e684f71587cc3e4c9d7cf0b7a54338e21d6f580c2ba3456470e864cca4eee40e",
+      "inventory/overview.json": "7440a5ef75b7a3c5abdf366d7dc9ac3d000be3c9fb73936ee2d4cd037225e825",
+      "inventory/inventory.json": "25bba104f7874748ec09b3e8ca4f65340633944bbc75e2c3e990443418e6c3cd",
+      "inventory/scan-cache.json": "4d1d1b310152d954acfdd39b930b974d5beb19ec6051174ab4818602464facda"
+    }
+  }
+}
