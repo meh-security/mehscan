@@ -285,18 +285,6 @@
         captures: { query: QUERY }
       - pattern: $QUERY_FUNCTION($QUERY, $PARAMETERS)
         captures: { query: QUERY, parameters: PARAMETERS }
-      - pattern: $DATABASE.query($QUERY, $PARAMETERS)
-        captures: { database: DATABASE, query: QUERY, parameters: PARAMETERS }
-      - pattern: $DATABASE.simple_query($QUERY)
-        captures: { database: DATABASE, query: QUERY }
-      - pattern: $DATABASE.batch_execute($QUERY)
-        captures: { database: DATABASE, query: QUERY }
-      - pattern: $DATABASE.query_one($QUERY, $PARAMETERS)
-        captures: { database: DATABASE, query: QUERY, parameters: PARAMETERS }
-      - pattern: $DATABASE.query_opt($QUERY, $PARAMETERS)
-        captures: { database: DATABASE, query: QUERY, parameters: PARAMETERS }
-      - pattern: $DATABASE.execute($QUERY, $PARAMETERS)
-        captures: { database: DATABASE, query: QUERY, parameters: PARAMETERS }
   tags: [database, sql, rust]
   ai: *database_guidance
   provenance:

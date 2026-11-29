@@ -366,25 +366,30 @@ fn native_template_refs(
 }
 
 /// Imported, top-level setup refs connected to a unique native template element.
-pub(crate) fn resolved_dom_refs<'tree>(
-    root: &Node<'tree, StrDoc<SupportLang>>,
+pub(super) fn resolved_dom_refs<'tree>(
+    syntax: &super::node_file_syntax::NodeFileSyntax<'tree>,
     templates: &BTreeMap<String, Capture>,
 ) -> BTreeMap<String, (Node<'tree, StrDoc<SupportLang>>, Capture)> {
     if templates.is_empty() {
         return BTreeMap::new();
     }
-    let mut factories = super::node_browser::imported_named_bindings(root, &["vue"], "ref");
+    let mut factories = super::node_browser::imported_named_bindings(
+        syntax.imports.iter().cloned(),
+        &["vue"],
+        "ref",
+    );
     factories.extend(super::node_browser::imported_named_bindings(
-        root,
+        syntax.imports.iter().cloned(),
         &["vue"],
         "shallowRef",
     ));
-    let keyed = super::node_browser::imported_named_bindings(root, &["vue"], "useTemplateRef");
+    let keyed = super::node_browser::imported_named_bindings(
+        syntax.imports.iter().cloned(),
+        &["vue"],
+        "useTemplateRef",
+    );
     let mut refs = BTreeMap::new();
-    for declaration in root
-        .dfs()
-        .filter(|n| n.kind().as_ref() == "variable_declarator")
-    {
+    for declaration in &syntax.variables {
         if !declaration
             .parent()
             .and_then(|n| n.parent())
@@ -431,7 +436,7 @@ pub(crate) fn resolved_dom_refs<'tree>(
             continue;
         };
         let name = name.text().to_string();
-        let mutated = root.dfs().any(|n| {
+        let mutated = syntax.writes.iter().any(|n| {
             matches!(
                 n.kind().as_ref(),
                 "assignment_expression" | "augmented_assignment_expression" | "update_expression"
@@ -441,11 +446,11 @@ pub(crate) fn resolved_dom_refs<'tree>(
                 .is_some_and(|left| {
                     let text: String = left.text().chars().filter(|c| !c.is_whitespace()).collect();
                     matches!(text.as_str(),t if t==name || t==format!("{name}.value"))
-                        && !ref_shadowed(&n, &name)
+                        && !ref_shadowed(n, &name)
                 })
         });
         if !mutated {
-            refs.insert(name, (declaration, template.clone()));
+            refs.insert(name, (declaration.clone(), template.clone()));
         }
     }
     refs

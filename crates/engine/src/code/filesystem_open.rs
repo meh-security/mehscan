@@ -1,6 +1,6 @@
 //! Filesystem API identity and effective open modes. These facts describe an
 //! operation, not path authority, containment, successful I/O or a verdict.
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
 
 use ast_grep_core::{Node, tree_sitter::StrDoc};
 use ast_grep_language::SupportLang;
@@ -11,7 +11,7 @@ use mehscan_core::{
 
 use super::{
     comments::CommentRanges, conditional::ConditionalRegions, literals::LiteralEnvironment,
-    native_api::NativeApiContext, symbols::FileSymbolEnvironment,
+    native_api::NativeApiContext, node_file_syntax::NodeFileSyntax, symbols::FileSymbolEnvironment,
 };
 type N<'a> = Node<'a, StrDoc<SupportLang>>;
 
@@ -403,6 +403,7 @@ pub(super) fn add<'a>(
     path: &str,
     root: &N<'a>,
     language: Language,
+    node_syntax: Option<&NodeFileSyntax<'a>>,
     symbols: &FileSymbolEnvironment,
     native: &NativeApiContext,
     php: Option<&super::php::PhpContext<'a>>,
@@ -415,17 +416,14 @@ pub(super) fn add<'a>(
     if language == Language::Rust || language == Language::Java {
         return;
     }
-    let node_language = matches!(
-        language,
-        Language::Javascript | Language::Typescript | Language::Tsx
-    );
-    let node_calls = if node_language {
-        super::node_context::filesystem_calls(path, root)
-    } else {
-        BTreeMap::new()
-    };
-    let bindings = Bindings::new(root);
-    let python_imports = PythonImports::new(root);
+    let node_language = node_syntax.is_some();
+    let node_calls = node_syntax
+        .map(|syntax| super::node_context::indexed_filesystem_calls(path, syntax))
+        .unwrap_or_default();
+    let binding_index = OnceCell::new();
+    let bindings = || binding_index.get_or_init(|| Bindings::new(root));
+    let python_import_index = OnceCell::new();
+    let python_imports = || python_import_index.get_or_init(|| PythonImports::new(root));
     let go_imports = if language == Language::Go {
         root.dfs()
             .filter(|n| n.kind().as_ref() == "import_spec")
@@ -441,19 +439,16 @@ pub(super) fn add<'a>(
     } else {
         BTreeMap::new()
     };
-    let calls = root
-        .dfs()
-        .filter(|n| {
-            matches!(
-                n.kind().as_ref(),
-                "call"
-                    | "call_expression"
-                    | "function_call_expression"
-                    | "invocation_expression"
-                    | "object_creation_expression"
-            )
-        })
-        .collect::<Vec<_>>();
+    let other_calls;
+    let calls = if let Some(syntax) = node_syntax {
+        &syntax.calls
+    } else {
+        other_calls = root
+            .dfs()
+            .filter(|node| super::node_file_syntax::is_call(node.kind().as_ref()))
+            .collect::<Vec<_>>();
+        &other_calls
+    };
     let calls_by_range = calls
         .iter()
         .map(|n| ((n.range().start, n.range().end), n))
@@ -477,10 +472,10 @@ pub(super) fn add<'a>(
             .map(|n| n.text().into_owned())
             .unwrap_or_default();
         if language == Language::Python {
-            return python_api(call, &callee, &python_imports, &bindings).is_some();
+            return python_api(call, &callee, python_imports(), bindings()).is_some();
         }
         if language == Language::Go {
-            return go_api(&go_imports, call, &callee, &bindings).is_some();
+            return go_api(&go_imports, call, &callee, bindings()).is_some();
         }
         if matches!(language, Language::C | Language::Cpp) {
             return native.call_name(call).is_some();
@@ -493,7 +488,7 @@ pub(super) fn add<'a>(
                         &callee,
                         &format!("System.IO.{ty}.{method}"),
                         symbols,
-                        &bindings,
+                        bindings(),
                     )
                 })
             });
@@ -501,8 +496,12 @@ pub(super) fn add<'a>(
         true
     });
     let mut generated = Vec::new();
-    for call in &calls {
+    for call in calls {
         if comments.is_in_comment(call.range()) {
+            continue;
+        }
+        let node_api = node_calls.get(&(call.range().start, call.range().end));
+        if node_language && node_api.is_none() {
             continue;
         }
         let args = arguments(call);
@@ -525,10 +524,7 @@ pub(super) fn add<'a>(
             .map(|n| n.text().into_owned())
             .unwrap_or_default();
         let mut operand = first.clone();
-        let (write, mode): (Option<bool>, Option<N<'a>>) = if node_language {
-            let Some(api) = node_calls.get(&(call.range().start, call.range().end)) else {
-                continue;
-            };
+        let (write, mode): (Option<bool>, Option<N<'a>>) = if let Some(api) = node_api {
             let method = api.rsplit('.').next().unwrap_or("");
             if matches!(method, "open" | "openSync") {
                 let mode = args.get(1).cloned();
@@ -567,7 +563,7 @@ pub(super) fn add<'a>(
                 continue;
             }
         } else if language == Language::Python {
-            let Some(api) = python_api(call, &callee, &python_imports, &bindings) else {
+            let Some(api) = python_api(call, &callee, python_imports(), bindings()) else {
                 continue;
             };
             if api == "pathlib.Path.open" {
@@ -612,7 +608,7 @@ pub(super) fn add<'a>(
             let mode = args.get(1).cloned();
             (mode_value(literals, mode.as_ref(), None), mode)
         } else if language == Language::Csharp {
-            let Some((kind, mode, access)) = dotnet_open(call, &callee, symbols, &bindings) else {
+            let Some((kind, mode, access)) = dotnet_open(call, &callee, symbols, bindings()) else {
                 continue;
             };
             operand = super::csharp_mainstream::formal_argument(call, "path", 0).unwrap_or(operand);
@@ -622,7 +618,7 @@ pub(super) fn add<'a>(
                 mode.as_ref(),
                 access.as_ref(),
                 symbols,
-                &bindings,
+                bindings(),
             );
             (write, mode)
         } else if language == Language::Kotlin {
@@ -737,7 +733,7 @@ pub(super) fn add<'a>(
                             .field("type")
                             .map(|n| n.text().into_owned())
                             .unwrap_or_default();
-                        dotnet_owned(call, &callee, "System.IO.FileStream", symbols, &bindings)
+                        dotnet_owned(call, &callee, "System.IO.FileStream", symbols, bindings())
                     })
         });
     }

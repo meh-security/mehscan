@@ -19,6 +19,105 @@ The report comparison used the installed Changed-review smoke attempt, one warm-
 
 Repeated calls to `scan_path_profiled` in one process share validated embedded rules and relations. On the same JavaScript fixture, median warm catalog loading fell from 14.7 ms to below the profiler’s one-microsecond resolution. Total warm scan time fell from 18.1 ms to 3.3 ms. Each version ran in three fresh processes with the first scan excluded and 11 subsequent scans measured per process. Source contents, ignore rules, file discovery and per-scan language selection are evaluated on each call.
 
+## Juice Shop Rust baseline
+
+The benchmark uses the published Linux x86-64 Mehscan v0.19.1 binary and a clean Juice Shop checkout at `1618a611b173b4bf114028e6e02549950606e29d`. The [baseline manifest](../research/juice_shop_baseline.json) records the commit and tree, release checksums, and reference output hashes. This checkout yields 391 attempted files, 39 parse failures, 870 evidence records, 77 security paths, and 119 inventory reviews.
+
+From the Mehscan repository root, prepare the inputs and run the benchmark on Linux x86-64 with four available CPUs and Python 3.9 or later.
+
+```sh
+benchmark_dir=$(mktemp -d)
+gh release download v0.19.1 --repo meh-security/mehscan \
+  --pattern 'mehscan-v0.19.1-linux-x86_64.zip*' --dir "$benchmark_dir"
+(
+  cd "$benchmark_dir" &&
+  sha256sum --check mehscan-v0.19.1-linux-x86_64.zip.sha256 &&
+  unzip mehscan-v0.19.1-linux-x86_64.zip mehscan &&
+  chmod u+x mehscan
+)
+git init -q "$benchmark_dir/juice-shop"
+git -C "$benchmark_dir/juice-shop" fetch --depth=1 https://github.com/juice-shop/juice-shop.git \
+  1618a611b173b4bf114028e6e02549950606e29d
+git -C "$benchmark_dir/juice-shop" switch --detach FETCH_HEAD
+python3 research/juice_shop_baseline.py --scanner "$benchmark_dir/mehscan" \
+  --source "$benchmark_dir/juice-shop" --output "$benchmark_dir/baseline"
+```
+
+The harness pins each process to the same four CPUs. It warms each workload once, then rotates the order across five measured rounds. Each round uses fresh processes for the one-worker and four-worker JSON scans and for a fresh four-worker review inventory. `results.json` records wall time, per-process peak RSS, and complete phase profiles for every measured run. Multi-worker per-file phase values sum elapsed time across files.
+
+| Workload | Median wall time | Wall-time range | Median peak RSS |
+| --- | ---: | ---: | ---: |
+| Raw scan, 1 worker | 4.29 s | 4.26–4.33 s | 55.3 MiB |
+| Raw scan, 4 workers | 2.10 s | 2.06–2.18 s | 63.4 MiB |
+| Review inventory, 4 workers | 3.23 s | 3.15–3.26 s | 76.8 MiB |
+
+These local results used CPU affinity 0–3. The one-worker scan profile recorded a median of 2.41 s in summaries and 0.75 s in project symbols plus Node context.
+
+Every invocation checks the full parsed scan or inventory outputs against the reference hashes. JSON object order and whitespace are immaterial. The inventory cache’s source root is verified and normalized so different checkout paths can use the same reference. The `reference/` directory contains one complete raw scan and all three inventory documents from the run. A mismatch exits with an error and saves the sample under `failure/`.
+
+For an optimization build, run the same command with `--candidate`, point `--scanner` to that build, and choose a new output directory. The candidate is held to the same output hashes. Compare timings and RSS from runs on the same machine with the same CPU affinity.
+
+### Shared JavaScript file lookups
+
+The filesystem pass now builds the generic binding and Python import indexes only when a language-specific check uses them. The browser, Node API, and filesystem passes share a file-local index of calls, imports, and binding candidates. Browser analysis also reuses fetch response bindings and message callback ranges within the pass.
+
+The comparison rotated the published v0.19.1 binary and two local Rust 1.88.0 release builds across five measured rounds on CPUs 0–3. Both local builds used locked dependencies and the repository’s release profile. Every sample matched the corresponding reference output hashes.
+
+| Workload | v0.19.1 wall / RSS | Lazy filesystem indexes only | Shared lookups and lazy indexes |
+| --- | ---: | ---: | ---: |
+| Raw scan, 1 worker | 4.34 s / 55.3 MiB | 3.97 s / 55.1 MiB | 3.17 s / 55.1 MiB |
+| Raw scan, 4 workers | 2.16 s / 63.5 MiB | 1.97 s / 63.3 MiB | 1.64 s / 63.5 MiB |
+| Review inventory, 4 workers | 3.29 s / 75.9 MiB | 3.07 s / 76.9 MiB | 2.67 s / 76.8 MiB |
+| One-worker summary phase | 2.42 s | 2.11 s | 1.32 s |
+
+One-worker summary times ranged from 2.34–2.45 s in the release, 2.10–2.21 s with lazy filesystem indexes, and 1.30–1.36 s with both changes.
+
+### JavaScript project parse reuse
+
+Module indexing and Node summaries can pass a parsed JavaScript, TypeScript, or TSX document to the next stage of the same scan. The cache admits up to 8 MiB by an estimate based on syntax node count and source length. File analysis takes ownership of a cached document when its parser matches. Uncached files and files that need a different parser are parsed on demand.
+
+`--timings` reports actual parser calls and elapsed parsing time separately for module indexing, Node project summaries, and primary file analysis. The project and file analysis profiles also report how many documents each reused. The existing phase timings continue to include the other work each stage performs.
+
+The pinned Juice Shop comparison alternated both local Rust 1.88.0 release builds over five measured rounds on CPUs 0–3. All 30 samples matched the reference scan or inventory hashes. The original module indexing count follows the export filter on the 391 prepared inputs. The original Node and primary analysis passes each parsed all 391 inputs.
+
+| Stage | Parse calls before | Parse calls with reuse | Median parser time with reuse, 1 worker |
+| --- | ---: | ---: | ---: |
+| Module indexing | 341 | 341 | 100 ms |
+| Node summaries | 391 | 254 | 96 ms |
+| Primary file analysis | 391 | 226 | 89 ms |
+
+| Workload | Before wall / RSS | With reuse wall / RSS |
+| --- | ---: | ---: |
+| Raw scan, 1 worker | 3.30 s / 54.7 MiB | 3.14 s / 63.1 MiB |
+| Raw scan, 4 workers | 1.61 s / 62.5 MiB | 1.48 s / 71.6 MiB |
+| Review inventory, 4 workers | 2.74 s / 75.7 MiB | 2.69 s / 77.0 MiB |
+
+Median one-worker project setup fell from 0.722 s to 0.673 s. The inventory wall-time ranges overlap across the two builds.
+
+### SQL rule matching
+
+The two general `rust-database-query` patterns cover the six former receiver-specific variants. JavaScript, TypeScript, and TSX SQL patterns with a literal member-call name use that name as an additional prefilter. The file's shared call index provides the exact method names, including Prisma's `$queryRawUnsafe` and `$executeRawUnsafe`. When a file needs parser recovery with a different grammar, the scanner uses the text prefilter and normal matching.
+
+Within a language, equivalent SQL patterns share a candidate search even when they name their captures differently. Each rule still resolves its own captures, receiver ownership, and argument roles. The `declarative_patterns_executed` counter counts eligible file-pattern pairs. Subtract `declarative_patterns_reused` to get the number of tree walks.
+
+In the `v2-php-native` fixture, shared searches avoided 24 of 1,048 walks. The Go and Java SQL protection fixtures also exercised shared searches. Each fixture produced byte-identical scan JSON.
+
+Sequelize's two-argument query patterns locate `bind` or `replacements` by key and capture the value at its source location. A later spread or computed key can make an earlier binding uncertain. Query sink evidence remains independent of the parameterization observation.
+
+On pinned Juice Shop, the SQL prefilters and catalog changes reduced declarative tree walks from 7,746 to 5,115. The median one-worker declarative phase fell from 521 ms to 437 ms, including the cost of building the method index. Shared search reuse accounted for zero walks on this corpus.
+
+Both Rust 1.88.0 release builds ran on CPUs 0–3 with one warm-up per workload and five alternating measured pairs. All 30 measured runs matched the reference scan or inventory hashes.
+
+| Workload | Before wall / peak RSS | With SQL changes wall / peak RSS |
+| --- | ---: | ---: |
+| Raw scan, 1 worker | 3.17 s / 60.4 MiB | 3.00 s / 64.0 MiB |
+| Raw scan, 4 workers | 1.48 s / 68.4 MiB | 1.44 s / 71.8 MiB |
+| Review inventory, 4 workers | 2.59 s / 73.9 MiB | 2.56 s / 77.3 MiB |
+
+The observed wall-time ranges overlapped for each workload. Median peak RSS increased by 3.4–3.6 MiB.
+
+A separate matcher comparison used the 19 SQL shapes per grammar shared by the original Rust and C# catalogs and the same 391 Juice Shop documents. On pre-parsed trees, both engines admitted 507 file-pattern pairs and returned identical byte ranges for all 30 matches and their captures. Median matching time was 26.6 ms in Rust and 2.47 ms in C# Native AOT at `147339c`. Five alternating process pairs measured seven warm iterations per process. The comparison includes pattern admission and capture collection. It excludes parsing, project setup, and rule-specific analysis.
+
 ## Test build footprint
 
 The 15 Go integration targets built 1,412,550,064 bytes of test executables. The combined target built 108,519,680 bytes with the same Rust test profile and debug info disabled. These totals count the executables in Cargo's build messages. They exclude shared dependencies and build intermediates.

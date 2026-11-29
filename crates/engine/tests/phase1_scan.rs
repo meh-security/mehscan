@@ -107,4 +107,14 @@ fn parallel_file_analysis_matches_single_worker_output() {
     assert_eq!(single.0, parallel.0);
     assert_eq!(single.1.worker_count, 1);
     assert_eq!(parallel.1.worker_count, 4);
+    for profile in [&single.1, &parallel.1] {
+        assert_eq!(profile.node_module_parse_calls, 1);
+        assert_eq!(profile.node_project_parse_calls, 3);
+        assert_eq!(profile.node_project_reused_documents, 1);
+        assert_eq!(profile.file_analysis.reused_documents, 4);
+        assert_eq!(
+            profile.file_analysis.parse_calls,
+            profile.file_analysis.files - 4
+        );
+    }
 }

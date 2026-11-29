@@ -1,6 +1,7 @@
 mod compiler;
 mod loader;
 mod relations;
+mod sql_patterns;
 mod validate;
 
 pub(crate) use compiler::{CompiledRule, compile_for_language, parser_language};

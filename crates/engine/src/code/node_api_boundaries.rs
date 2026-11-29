@@ -15,6 +15,7 @@ use super::{
     context::enclosing_symbol,
     literals::LiteralEnvironment,
     matcher::{evidence_id, location},
+    node_file_syntax::NodeFileSyntax,
     reachability,
     symbols::FileSymbolEnvironment,
 };
@@ -25,6 +26,7 @@ type Ast<'a> = Node<'a, StrDoc<SupportLang>>;
 pub(super) fn add_boundaries<'a>(
     path: &str,
     root: &Ast<'a>,
+    syntax: &NodeFileSyntax<'a>,
     language: Language,
     symbols: &FileSymbolEnvironment,
     comments: &CommentRanges,
@@ -53,21 +55,18 @@ pub(super) fn add_boundaries<'a>(
     {
         return;
     }
-    let mut functions = Vec::new();
+    let functions = syntax.scopes.iter().filter(|node| is_function(node));
     let mut request_effects = RequestEffects::default();
-    for node in root.dfs() {
-        if needs_metadata {
-            request_effects.record(&node);
-        }
-        if is_function(&node) {
-            functions.push(node);
+    if needs_metadata {
+        for node in syntax.binding_nodes() {
+            request_effects.record(node);
         }
     }
-    let mut responses = super::node_express::typed_response_bindings(root);
+    let mut responses = super::node_express::typed_response_bindings(root, &syntax.scopes);
     let mut requests = BTreeMap::new();
-    let routers = root
-        .dfs()
-        .filter(|n| n.kind().as_ref() == "variable_declarator")
+    let routers = syntax
+        .variables
+        .iter()
         .filter_map(|n| {
             let name = n.field("name")?;
             let value = n.field("value")?;
@@ -76,14 +75,15 @@ pub(super) fn add_boundaries<'a>(
                 && value.kind().as_ref() == "call_expression"
                 && ["express", "express.Router"]
                     .iter()
-                    .any(|api| exact_imported_api(root, symbols, &callee, api, language)))
+                    .any(|api| exact_imported_api(syntax, symbols, &callee, api, language)))
             .then(|| n.range().start)
         })
         .collect::<BTreeSet<_>>();
 
     // Resolve only inline or uniquely named local handlers on identified routers.
-    for call in root
-        .dfs()
+    for call in syntax
+        .calls
+        .iter()
         .filter(|n| n.kind().as_ref() == "call_expression")
     {
         let Some(callee) = call.field("function") else {
@@ -95,20 +95,20 @@ pub(super) fn add_boundaries<'a>(
         if !matches!(
             method.as_str(),
             "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "all" | "use"
-        ) || !router_receiver(root, &receiver, &routers, 0)
+        ) || !router_receiver(syntax, &receiver, &routers, 0)
         {
             continue;
         }
-        for argument in arguments(&call) {
+        for argument in arguments(call) {
             let handler = if is_function(&argument) {
                 Some(argument)
             } else if argument.kind().as_ref() == "identifier" {
                 let matches = functions
-                    .iter()
+                    .clone()
                     .filter(|f| function_name(f).as_deref() == Some(argument.text().as_ref()))
                     .collect::<Vec<_>>();
                 (matches.len() == 1
-                    && stable_binding(root, &argument)
+                    && stable_indexed_binding(syntax, &argument)
                     && matches[0]
                         .ancestors()
                         .find(|n| {
@@ -220,14 +220,14 @@ pub(super) fn add_boundaries<'a>(
         };
         let template_api = ["nunjucks.renderString", "nunjucks.compile"]
             .into_iter()
-            .find(|api| exact_imported_api(root, symbols, &callee, api, language))
+            .find(|api| exact_imported_api(syntax, symbols, &callee, api, language))
             .map(str::to_string)
             .or_else(|| {
                 let (receiver, method) = member(&callee)?;
                 if method != "renderString" || receiver.kind().as_ref() != "identifier" {
                     return None;
                 }
-                let declaration = unique_declaration(root, &receiver)?;
+                let declaration = unique_declaration(syntax, &receiver)?;
                 let value = declaration.field("value")?;
                 let target = if value.kind().as_ref() == "new_expression" {
                     value.field("constructor")?
@@ -241,7 +241,7 @@ pub(super) fn add_boundaries<'a>(
                 } else {
                     "nunjucks.configure"
                 };
-                exact_imported_api(root, symbols, &target, api, language)
+                exact_imported_api(syntax, symbols, &target, api, language)
                     .then(|| "nunjucks.Environment.renderString".to_string())
             });
         let (capability, suffix, canonical, role) = if let Some(api) = template_api {
@@ -264,7 +264,7 @@ pub(super) fn add_boundaries<'a>(
             let Some(names) = responses.get(&function.range().start) else {
                 continue;
             };
-            if !response_receiver(root, &receiver, names, 0) {
+            if !response_receiver(syntax, &receiver, names, 0) {
                 continue;
             }
             (
@@ -530,19 +530,37 @@ fn push_request_metadata<'a>(
 // Conservative local identity check. A competing declaration or assignment is
 // unresolved; this pass does not guess which dynamic receiver wins.
 pub(crate) fn stable_binding(root: &Ast<'_>, identifier: &Ast<'_>) -> bool {
+    stable_binding_in(identifier, root.dfs(), root.dfs(), root.dfs())
+}
+
+fn stable_indexed_binding(syntax: &NodeFileSyntax<'_>, identifier: &Ast<'_>) -> bool {
+    stable_binding_in(
+        identifier,
+        syntax.variables.iter().cloned(),
+        syntax.imports.iter().cloned(),
+        syntax.writes.iter().cloned(),
+    )
+}
+
+fn visible_declaration(node: &Ast<'_>, name: &str, at: usize) -> bool {
+    node.kind().as_ref() == "variable_declarator"
+        && node.field("name").is_some_and(|left| left.text() == name)
+        && owner(node).is_none_or(|function| function.range().contains(&at))
+}
+
+fn stable_binding_in<'tree>(
+    identifier: &Ast<'_>,
+    variables: impl Iterator<Item = Ast<'tree>>,
+    imports: impl Iterator<Item = Ast<'tree>>,
+    mut writes: impl Iterator<Item = Ast<'tree>>,
+) -> bool {
     let name = identifier.text();
-    let declarations = root
-        .dfs()
-        .filter(|n| {
-            n.kind().as_ref() == "variable_declarator"
-                && n.field("name").is_some_and(|left| left.text() == name)
-                && owner(n).is_none_or(|f| f.range().contains(&identifier.range().start))
-        })
-        .collect::<Vec<_>>();
-    if declarations.len() > 1 {
-        return false;
-    }
-    if let Some(declaration) = declarations.first() {
+    let at = identifier.range().start;
+    let mut declarations = variables.filter(|n| visible_declaration(n, &name, at));
+    if let Some(declaration) = declarations.next() {
+        if declarations.next().is_some() {
+            return false;
+        }
         if declaration
             .parent()
             .is_some_and(|n| n.kind().as_ref() == "lexical_declaration")
@@ -558,14 +576,10 @@ pub(crate) fn stable_binding(root: &Ast<'_>, identifier: &Ast<'_>) -> bool {
         {
             return false;
         }
-        if declaration.range().end > identifier.range().start {
+        if declaration.range().end > at {
             return false;
         }
-        if owner(declaration).is_some_and(|f| !f.range().contains(&identifier.range().start)) {
-            return false;
-        }
-        if root
-            .dfs()
+        if imports
             .filter(|n| n.kind().as_ref() == "import_statement")
             .any(|n| {
                 n.dfs()
@@ -587,55 +601,53 @@ pub(crate) fn stable_binding(root: &Ast<'_>, identifier: &Ast<'_>) -> bool {
             return false;
         }
     }
-    !root.dfs().any(|n| {
-        if n.range().start >= identifier.range().start
-            || owner(&n).is_some_and(|f| !f.range().contains(&identifier.range().start))
+    !writes.any(|n| {
+        if !matches!(
+            n.kind().as_ref(),
+            "assignment_expression" | "augmented_assignment_expression"
+        ) || n.range().start >= at
+            || owner(&n).is_some_and(|f| !f.range().contains(&at))
         {
             return false;
         }
-        match n.kind().as_ref() {
-            "assignment_expression" | "augmented_assignment_expression" => {
-                n.field("left").is_some_and(|left| {
-                    left.text() == name
-                        || (left.kind().as_ref() == "subscript_expression"
-                            && root_identifier(&left).text() == name)
-                        || member(&left).is_some_and(|(object, method)| {
-                            object.text() == name
-                                && matches!(
-                                    method.as_str(),
-                                    "renderString"
-                                        | "Router"
-                                        | "route"
-                                        | "get"
-                                        | "post"
-                                        | "put"
-                                        | "patch"
-                                        | "delete"
-                                        | "head"
-                                        | "options"
-                                        | "all"
-                                        | "use"
-                                        | "compile"
-                                        | "configure"
-                                        | "Environment"
-                                        | "sendFile"
-                                        | "download"
-                                        | "status"
-                                        | "set"
-                                        | "header"
-                                        | "type"
-                                        | "append"
-                                        | "attachment"
-                                )
-                        })
+        n.field("left").is_some_and(|left| {
+            left.text() == name
+                || (left.kind().as_ref() == "subscript_expression"
+                    && root_identifier(&left).text() == name)
+                || member(&left).is_some_and(|(object, method)| {
+                    object.text() == name
+                        && matches!(
+                            method.as_str(),
+                            "renderString"
+                                | "Router"
+                                | "route"
+                                | "get"
+                                | "post"
+                                | "put"
+                                | "patch"
+                                | "delete"
+                                | "head"
+                                | "options"
+                                | "all"
+                                | "use"
+                                | "compile"
+                                | "configure"
+                                | "Environment"
+                                | "sendFile"
+                                | "download"
+                                | "status"
+                                | "set"
+                                | "header"
+                                | "type"
+                                | "append"
+                                | "attachment"
+                        )
                 })
-            }
-            _ => false,
-        }
+        })
     })
 }
-pub(crate) fn exact_imported_api(
-    root: &Ast<'_>,
+fn exact_imported_api(
+    syntax: &NodeFileSyntax<'_>,
     symbols: &FileSymbolEnvironment,
     callee: &Ast<'_>,
     api: &str,
@@ -658,38 +670,24 @@ pub(crate) fn exact_imported_api(
                     .any(|n| n.kind().as_ref() == "identifier" && n.text() == head.text())
             })
         && symbols.resolve_imported(&observed, api).is_some()
-        && stable_binding(root, &head)
+        && stable_indexed_binding(syntax, &head)
 }
 fn root_identifier<'a>(node: &Ast<'a>) -> Ast<'a> {
     node.field("object")
         .map(|n| root_identifier(&n))
         .unwrap_or_else(|| node.clone())
 }
-fn unique_declaration<'a>(root: &Ast<'a>, receiver: &Ast<'a>) -> Option<Ast<'a>> {
-    if !stable_binding(root, receiver) {
-        return None;
-    }
-    let declarations = root
-        .dfs()
-        .filter(|n| {
-            n.kind().as_ref() == "variable_declarator"
-                && n.field("name")
-                    .is_some_and(|name| name.text() == receiver.text())
-                && owner(n).is_none_or(|f| f.range().contains(&receiver.range().start))
-        })
-        .collect::<Vec<_>>();
-    if declarations.len() != 1 || declarations[0].range().end > receiver.range().start {
-        return None;
-    }
-    let declaration = &declarations[0];
-    let scope = owner(declaration);
-    if scope.is_some_and(|f| !f.range().contains(&receiver.range().start)) {
-        return None;
-    }
-    Some(declaration.clone())
+fn unique_declaration<'a>(syntax: &NodeFileSyntax<'a>, receiver: &Ast<'a>) -> Option<Ast<'a>> {
+    let name = receiver.text();
+    let at = receiver.range().start;
+    let declaration = syntax
+        .variables
+        .iter()
+        .find(|n| visible_declaration(n, &name, at))?;
+    stable_indexed_binding(syntax, receiver).then(|| declaration.clone())
 }
 fn router_receiver<'a>(
-    root: &Ast<'a>,
+    syntax: &NodeFileSyntax<'a>,
     node: &Ast<'a>,
     routers: &BTreeSet<usize>,
     depth: usize,
@@ -698,7 +696,8 @@ fn router_receiver<'a>(
         return false;
     }
     if node.kind().as_ref() == "identifier" {
-        return unique_declaration(root, node).is_some_and(|d| routers.contains(&d.range().start))
+        return unique_declaration(syntax, node)
+            .is_some_and(|d| routers.contains(&d.range().start))
             && !owner(node)
                 .and_then(|n| n.field("parameters"))
                 .is_some_and(|p| p.dfs().any(|n| n.text() == node.text()));
@@ -706,15 +705,21 @@ fn router_receiver<'a>(
     node.field("function")
         .and_then(|n| member(&n))
         .is_some_and(|(receiver, method)| {
-            method == "route" && router_receiver(root, &receiver, routers, depth + 1)
+            method == "route" && router_receiver(syntax, &receiver, routers, depth + 1)
         })
 }
-fn response_receiver(root: &Ast<'_>, node: &Ast<'_>, names: &[String], depth: usize) -> bool {
+fn response_receiver(
+    syntax: &NodeFileSyntax<'_>,
+    node: &Ast<'_>,
+    names: &[String],
+    depth: usize,
+) -> bool {
     if depth > 4 {
         return false;
     }
     if node.kind().as_ref() == "identifier" {
-        return names.iter().any(|n| n == node.text().as_ref()) && stable_binding(root, node);
+        return names.iter().any(|n| n == node.text().as_ref())
+            && stable_indexed_binding(syntax, node);
     }
     node.field("function")
         .and_then(|n| member(&n))
@@ -722,6 +727,6 @@ fn response_receiver(root: &Ast<'_>, node: &Ast<'_>, names: &[String], depth: us
             matches!(
                 method.as_str(),
                 "status" | "set" | "header" | "type" | "attachment" | "append"
-            ) && response_receiver(root, &receiver, names, depth + 1)
+            ) && response_receiver(syntax, &receiver, names, depth + 1)
         })
 }

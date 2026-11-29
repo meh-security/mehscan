@@ -636,6 +636,45 @@ fn properties<'a>(object: &JsNode<'a>) -> Option<BTreeMap<String, JsNode<'a>>> {
     Some(properties)
 }
 
+pub(super) fn sequelize_bound_parameters<'a>(options: &JsNode<'a>) -> Option<JsNode<'a>> {
+    if options.kind().as_ref() != "object" {
+        return None;
+    }
+    let mut bind = None;
+    let mut replacements = None;
+    for option in options
+        .children()
+        .filter(|node| node.is_named() && node.kind().as_ref() != "comment")
+    {
+        let (key, value) = match option.kind().as_ref() {
+            "pair" => (option.field("key"), option.field("value")),
+            "shorthand_property_identifier" => (Some(option.clone()), Some(option)),
+            "method_definition" => (option.field("name"), None),
+            _ => (None, None),
+        };
+        let Some(key) = key.filter(|key| {
+            matches!(
+                key.kind().as_ref(),
+                "property_identifier" | "shorthand_property_identifier" | "string" | "number"
+            ) && !key.text().contains('\\')
+        }) else {
+            // An unknown key or spread may overwrite either earlier value.
+            bind = None;
+            replacements = None;
+            continue;
+        };
+        match key.text().as_ref() {
+            "bind" | "'bind'" | "\"bind\"" => bind = value,
+            "replacements" | "'replacements'" | "\"replacements\"" => replacements = value,
+            _ => {}
+        }
+    }
+    // When both keys are present, keep the first effective control as before.
+    bind.into_iter()
+        .chain(replacements)
+        .min_by_key(|node| node.range().start)
+}
+
 fn invocation_arguments<'a>(index: &LocalObjects<'a>, item: &Evidence) -> Option<Vec<JsNode<'a>>> {
     let call = index.nodes.get(&(
         item.location.start.byte_offset,
