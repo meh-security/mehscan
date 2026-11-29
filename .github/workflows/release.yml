@@ -34,7 +34,7 @@ jobs:
   build:
     name: Build, test, and attest (${{ matrix.platform }})
     runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","windows-x86_64":"windows-2025","macos-x86_64":"macos-15-intel","macos-aarch64":"macos-15"}')[matrix.platform] }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.platform == 'macos-x86_64' && 90 || 60 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
