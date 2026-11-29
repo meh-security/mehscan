@@ -1,6 +1,6 @@
 [package]
 name = "mehscan-engine"
-version = "0.19.2"
+version = "0.20.0"
 description = "Deterministic source analysis and bounded security relationships for Mehscan"
 edition.workspace = true
 rust-version.workspace = true
